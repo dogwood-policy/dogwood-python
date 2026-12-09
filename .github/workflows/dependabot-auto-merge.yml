@@ -1,0 +1,29 @@
+name: dependabot-auto-merge
+
+# Turns on auto-merge for Dependabot's patch and minor updates. GitHub merges
+# the PR only once the main ruleset is satisfied: CI green and one human
+# approval. Major updates are left for a person to merge by hand.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  auto-merge:
+    # `github.actor` as well as the PR author: a person pushing to a
+    # Dependabot branch must not get their commits auto-merged.
+    if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      - if: steps.metadata.outputs.update-type != 'version-update:semver-major'
+        run: gh pr merge --auto --merge "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

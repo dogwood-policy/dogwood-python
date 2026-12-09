@@ -1,0 +1,131 @@
+name: lockfile-fix
+
+# Opens (or refreshes) a PR that moves Cargo.lock off crates cargo-deny
+# rejects: yanked versions, and versions with a RustSec vulnerability.
+# Dependabot covers neither in time: it does not react to yanks, and its
+# security updates only see advisories that are in the GitHub Advisory
+# Database. The fix is `cargo update -p <crate>@<version>` for each flagged
+# crate, i.e. the smallest semver-compatible move.
+#
+# The PR gets auto-merge, so it merges once CI is green and a person approves
+# it (main ruleset). PRs opened with GITHUB_TOKEN do not trigger workflows, so
+# this workflow dispatches ci.yml on the PR branch itself; the resulting check
+# runs are what the ruleset's required checks see.
+#
+# Needs the repo setting "Allow GitHub Actions to create and approve pull
+# requests" (Settings -> Actions -> General).
+on:
+  # Shortly after ci.yml's daily audit.
+  schedule:
+    - cron: "30 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lockfile-fix
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  BRANCH: bot/lockfile-fix
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the fix branch
+      pull-requests: write # open the PR and enable auto-merge
+      actions: write # dispatch ci.yml on the fix branch
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          # This job pushes the fix branch. Nothing below runs dependency
+          # code: neither `cargo update` nor `cargo deny` builds crates.
+          persist-credentials: true
+
+      - run: rustup toolchain install
+
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-deny@0.20.2
+
+      # cargo-deny prints its diagnostics as JSON lines on stderr. Keep the
+      # crates that fail the check as yanked or vulnerable.
+      - name: Find rejected crates
+        id: find
+        run: |
+          cargo deny --locked --format json check advisories 2> deny.jsonl || true
+          jq -r 'select(.type == "diagnostic")
+                 | .fields
+                 | select(.severity == "error")
+                 | select(.code == "yanked" or .code == "vulnerability")
+                 | .graphs[]?.Krate | "\(.name)@\(.version)"' deny.jsonl \
+            | sort -u > crates.txt
+          echo "Rejected crates:"; cat crates.txt
+          echo "count=$(wc -l < crates.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Update Cargo.lock
+        if: steps.find.outputs.count != '0'
+        id: update
+        run: |
+          args=()
+          while read -r spec; do args+=(-p "$spec"); done < crates.txt
+          cargo update "${args[@]}"
+          if git diff --quiet -- Cargo.lock; then
+            echo "No semver-compatible fix is available yet."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push the fix branch
+        if: steps.update.outputs.changed == 'true'
+        id: push
+        run: |
+          # An open PR already carrying this exact lockfile needs nothing new;
+          # re-pushing would only restart its CI.
+          if git fetch --quiet origin "$BRANCH" 2>/dev/null \
+             && git diff --quiet FETCH_HEAD -- Cargo.lock \
+             && git merge-base --is-ancestor origin/main FETCH_HEAD; then
+            echo "Branch $BRANCH is already up to date."
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo 'fix(deps): update yanked or vulnerable crates in Cargo.lock'
+            echo
+            echo 'cargo-deny rejected:'
+            sed 's/^/- /' crates.txt
+          } > msg.txt
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -B "$BRANCH"
+          git commit --quiet -F msg.txt -- Cargo.lock
+          git push --force origin "$BRANCH"
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Open the PR, enable auto-merge, run CI
+        if: steps.push.outputs.pushed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pr=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url')
+          if [ -z "$pr" ]; then
+            {
+              echo 'Automated by `.github/workflows/lockfile-fix.yml`.'
+              echo
+              echo '`cargo deny check advisories` rejected these locked crates as yanked or vulnerable:'
+              echo
+              sed 's/^/- `/; s/$/`/' crates.txt
+              echo
+              echo 'Each was moved with `cargo update -p <crate>@<version>`. Lockfile-only change; merges automatically once CI passes and it is approved.'
+            } > body.md
+            pr=$(gh pr create --base main --head "$BRANCH" \
+              --title 'fix(deps): update yanked or vulnerable crates in Cargo.lock' \
+              --body-file body.md)
+          fi
+          gh pr merge --auto --merge "$pr"
+          gh workflow run ci.yml --ref "$BRANCH"
